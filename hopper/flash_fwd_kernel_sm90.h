@@ -71,6 +71,13 @@ public:
     using TileSchedulerArguments = typename flash::TileSchedulerArguments;
     using TileSchedulerParams = typename TileScheduler::Params;
 
+    // [FA3-STUDY] Warp specialization: the CTA is split into
+    //   - 1 "load" (producer) warpgroup  = 128 threads: only issues TMA / cp.async, never touches tensor cores.
+    //   - 1..3 "MMA" (consumer) warpgroups: run WGMMA + softmax + epilogue. Typical config is 2
+    //     (=> 384 threads/CTA), each owning kBlockM/2 rows of the Q tile (see AtomLayoutQK in the mainloop).
+    // The two groups communicate only through smem pipelines (pipeline_k/v below) and named barriers.
+    // This is the Hopper replacement for FA2's "every warp both loads and computes" style: memory
+    // latency is hidden by a dedicated DMA warpgroup instead of by high occupancy.
     static constexpr uint32_t NumLoadWarpGroups = 1;
     static constexpr uint32_t NumMmaWarpGroups = CUTE_STATIC_V(size(TiledMmaPV{})) / cutlass::NumThreadsPerWarpGroup;
     static constexpr uint32_t MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMmaPV{})) + (NumLoadWarpGroups * cutlass::NumThreadsPerWarpGroup);
@@ -79,6 +86,14 @@ public:
 
     /// Register requirement for Load and Math WGs
     // If we use cp.async to load K and V, we need more registers for the producer WG.
+    // [FA3-STUDY] Dynamic register reallocation (Hopper `setmaxnreg` PTX instruction, exposed as
+    // cutlass::arch::warpgroup_reg_dealloc/alloc below). The SM register file is a fixed pool shared
+    // by all resident warps. A pure-TMA producer thread needs almost no registers (TMA hardware does
+    // the address math), so the producer WG *donates* registers down to 24/thread and each consumer
+    // WG grows to 240/thread. 24*128 + 2*240*128 = 64512 regs ~= the 64K/SM budget. The extra
+    // consumer registers are what make it possible to keep the whole fp32 O accumulator
+    // (kBlockM x headdim_v per WG) plus an S tile in registers without spilling.
+    // Constraint: setmaxnreg values must be multiples of 8, and all warps in the WG must execute it.
     static constexpr uint32_t LoadRegisterRequirement = NumMmaWarpGroups == 1 ? 56 : (NumMmaWarpGroups == 2 ? (Use_TMA_KV ? 24 : 40) : 32);
     static constexpr uint32_t MmaRegisterRequirement = NumMmaWarpGroups == 1 ? 256 : (NumMmaWarpGroups == 2 ? (Use_TMA_KV ? 240 : 232) : 160);
     // If you want to print from the producer warp, you'd need to increase the number of registers
@@ -89,6 +104,17 @@ public:
     // Kernel level shared memory storage
     // We overlap the shared memory for the mainloop and epilogue. However, we only want smem_o to overlap with smem_v
     // and nothing else, so we'll pad in case sizeof(smem_o) > sizeof(smem_v).
+    // [FA3-STUDY] Smem map (union!):  [ smem_v | smem_q | smem_k ]  <- mainloop view
+    //                                 [ smem_o | ......          ]  <- epilogue view (aliases smem_v)
+    // The epilogue writes O into the same bytes that held V. This saves ~kBlockN*headdim_v*2B*kStages
+    // of smem but creates a cross-tile hazard: the *next* tile's V TMA load must not start until the
+    // O TMA store of the *current* tile has drained. That ordering is enforced by barrier_O below:
+    // the epilogue arrives on it after tma_store_wait<0>, and the producer waits on it before issuing
+    // the first V load of the next tile (mainloop load(), "barrier_O.wait").
+    // barrier_Q is a *transaction* barrier when Q comes via TMA (the TMA engine itself arrives on it
+    // with TmaTransactionBytesQ); it becomes a plain ClusterBarrier when Q is loaded with cp.async
+    // (PackGQA), where all NumProducerThreads arrive instead. Phase alternates with work_idx%2 across
+    // persistent tiles, so no reset is ever needed.
     static constexpr int mainloop_smem_padding_ = int(sizeof(typename CollectiveEpilogue::TensorStorage)) - int(sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_v)));
     static constexpr int mainloop_smem_padding = mainloop_smem_padding_ < 0 ? 0 : mainloop_smem_padding_;
     struct SharedStorage {
@@ -198,6 +224,10 @@ public:
         int const warp_idx = cutlass::canonical_warp_idx_sync();
 
         // Issue Tma Descriptor Prefetch from a single thread
+        // [FA3-STUDY] TMA copies are driven by a 128-byte descriptor that lives in gmem (built on the
+        // host in to_underlying_arguments via make_tma_copy). prefetch pulls it into the const cache
+        // so the first cp.async.bulk.tensor doesn't stall on a descriptor fetch. Note elect_one_sync():
+        // TMA-related instructions are issued by exactly ONE thread; the hardware does the rest.
         if (warp_idx == 0 && lane_predicate) {
             CollectiveMainloop::prefetch_tma_descriptors(params.mainloop);
             CollectiveEpilogue::prefetch_tma_descriptors(params.epilogue);
@@ -216,6 +246,23 @@ public:
         }
 
         // We're counting on pipeline_k to call cutlass::arch::fence_barrier_init();
+        // [FA3-STUDY] Pipeline construction. Each MainloopPipeline{K,V} is a kStages(=2)-deep circular
+        // buffer protocol over the K/V smem stages. Per stage there are TWO mbarriers in
+        // shared_storage.pipelines: "full" (producer -> consumer: data ready) and "empty"
+        // (consumer -> producer: stage reusable). The dance per stage:
+        //   producer: producer_acquire(state)  = wait on empty[i] with producer's phase bit
+        //             tma copy .with(full[i])   = hardware arrives on full[i] with N bytes when done
+        //   consumer: consumer_wait(state)     = wait on full[i] with consumer's phase bit
+        //             ... WGMMA reads the stage from smem ...
+        //             consumer_release(state)  = arrive on empty[i]
+        // PipelineTmaAsync means "full" is a *transaction* barrier: transaction_bytes below
+        // (TmaTransactionBytesK = kBlockN*headdim*sizeof(Element)) must exactly match what TMA writes,
+        // or the barrier never flips (classic hang) / flips early (classic race).
+        // num_consumers = NumMmaThreads: every consumer thread arrives on "empty" at release.
+        // With ClusterShape > 1 the barriers are cluster-scoped so a multicast TMA load can satisfy
+        // both CTAs' full-barriers with one HBM read.
+        // The KV-cp.async variant (PagedKVNonTMA) swaps in PipelineAsync: no transaction counting,
+        // producer threads arrive on "full" themselves via cpasync_barrier_arrive.
         PipelineParamsK pipeline_params_k;
         pipeline_params_k.role = warp_group_idx == 0
             ? MainloopPipelineK::ThreadCategory::Producer
@@ -306,6 +353,14 @@ public:
         TileScheduler scheduler(reinterpret_cast<typename TileScheduler::SharedStorage*>(&shared_storage.pipelines.smem_scheduler));
 
         if (warp_group_idx == 0) {  // Producer
+            // [FA3-STUDY] PRODUCER warpgroup path. From here on these 128 threads only:
+            //   1. (AppendKV) TMA-load new KV and sync with consumers writing it to the cache,
+            //   2. call mainloop.load(): Q once per tile, then stream K/V blocks through the
+            //      kStages-deep pipelines (see mainloop_fwd_sm90_tma_gmma_ws.hpp for the details),
+            //   3. loop to the next persistent tile from the scheduler.
+            // If everything is TMA (SingleProducerWarp): only warp 0 of the WG survives (line below
+            // returns the other 3 warps) and within warp 0 a single elected lane issues all copies.
+            // The whole memory system of the CTA is then driven by ONE thread.
             cutlass::arch::warpgroup_reg_dealloc<LoadRegisterRequirement>();
 
             // The pipelines for AppendKV and main attention are different, since e.g. main attention
@@ -358,6 +413,12 @@ public:
             }
             mainloop.load_tail(pipeline_k, pipeline_v, pipeline_vt, smem_pipe_write, shared_storage, work_idx);
         } else {  // Consumer
+            // [FA3-STUDY] CONSUMER (MMA) warpgroup path. Per persistent tile:
+            //   softmax state + fp32 O accumulator (tOrO) live entirely in registers;
+            //   mainloop.mma() runs the pipelined  S=QK^T -> softmax -> O+=PV  loop (the core of FA3,
+            //   heavily annotated in the mainloop file); then epilogue.store() TMA-stores O and LSE.
+            // Note get_next_work is called BEFORE the epilogue: the scheduler prefetches the next
+            // tile coordinates while the O store drains — another latency-hiding trick.
             cutlass::arch::warpgroup_reg_alloc<MmaRegisterRequirement>();
 
             // Initialize matmul objects.

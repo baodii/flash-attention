@@ -308,6 +308,14 @@ struct CollectiveEpilogueFwd {
         }
 
         // Step 3: Write O from smem -> gmem
+        // [FA3-STUDY] TMA STORE closes the pipeline loop. O was copied regs->smem_o (which ALIASES
+        // smem_v!) in step 1; here one elected thread issues cp.async.bulk.tensor in the store
+        // direction. Stores have no mbarrier — completion is tracked with a commit/wait fence:
+        // tma_store_arrive() commits, tma_store_wait<0>() blocks until the data has left smem.
+        // Only then does barrier_O.arrive(cta_id) run — for EVERY CTA in the cluster, because a
+        // multicast V load into this CTA's smem is issued by peers too; the producer's
+        // barrier_O.wait() in load() is what makes the next tile's V load safe. This chain
+        // (tma_store_wait -> barrier_O -> V TMA) is the price of the smem_o/smem_v union.
         if constexpr (Use_TMA_O) {
             Tensor mO = params.tma_store_O.get_tma_tensor(params.shape_O)(_, _, bidh, bidb, split_idx);
             Tensor gO = local_tile(mO, select<0, 1>(TileShape_MNK_PV{}), make_coord(m_block, _0{}));  // (M, K)

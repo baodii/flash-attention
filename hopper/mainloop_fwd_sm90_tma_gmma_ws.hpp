@@ -76,6 +76,25 @@ struct CollectiveMainloopFwdSm90 {
     static_assert(!LargeHeadDimV || kBlockM <= 64, "kBlockM must be 64 or less for large Headdim_V");
     static_assert(!LargeHeadDimV || !MmaPV_is_RS, "MmaPV must be SS for large Headdim_V");
 
+    // [FA3-STUDY] WGMMA operand modes. wgmma.mma_async on Hopper can read:
+    //   - B: ALWAYS from shared memory (via a 64-bit "matrix descriptor" encoding smem addr +
+    //        leading/stride byte offsets + swizzle mode — see GMMA::make_gmma_desc),
+    //   - A: from shared memory ("SS" atom, ss_op_selector) or registers ("RS", rs_op_selector).
+    // The C accumulator is always registers (fp32 here).
+    // Choices in this kernel:
+    //   GEMM0  S = Q @ K^T : SS. Q *could* sit in registers (it's reused every iteration) but
+    //          register bandwidth is the consumer WG's real bottleneck — softmax + O accumulation
+    //          already saturate it, and WGMMA-SS fetches operands into the tensor core without
+    //          touching the register file at all. So Q stays in smem. (MmaQK_is_RS below = false.)
+    //   GEMM1  O += P @ V  : usually RS (MmaPV_is_RS from tile_size.h): P was just *computed* in
+    //          registers by softmax, so feeding it straight from registers avoids a
+    //          regs->smem->tensor-core round trip. When smem budget allows and it's faster to
+    //          overlap differently (some hdim/paged configs, LargeHeadDimV), P is instead staged
+    //          through smem_p ("SS") — see write_P_to_smem / arrive_on_P_write_barrier in mma().
+    // Asynchrony: flash::gemm<zero_init, wg_wait>(...) (utils.h) issues the k-loop of wgmma
+    // instructions, then wgmma.commit_group. wg_wait=-1 means DO NOT wait — the caller later uses
+    // warpgroup_wait<N>() ("block until <= N groups pending"). That deferred wait is the mechanism
+    // behind the whole GEMM/softmax overlap in mma() below.
     // Register bandwidth is actually a bottleneck so we don't want Q to be in registers.
     // Leaving this option here for reference.
     static constexpr bool MmaQK_is_RS = false;
@@ -118,12 +137,25 @@ struct CollectiveMainloopFwdSm90 {
 
     static constexpr int NumMmaThreadsQK = size(TiledMmaQK{});
     static constexpr int NumMmaThreads = size(TiledMmaPV{});
+    // [FA3-STUDY] Pure-TMA configs need only 1 producer *warp* (really 1 thread; see
+    // elect_one_sync in load()). Anything involving cp.async (PackGQA Q-load, paged KV gather)
+    // or the FP8 in-smem V transpose needs all 128 threads of the producer warpgroup.
     static constexpr int NumProducerThreads = !Transpose_V && Use_TMA_KV && Use_TMA_Q ? cutlass::NumThreadsPerWarp : cutlass::NumThreadsPerWarpGroup;
     static_assert(NumMmaThreadsQK % cutlass::NumThreadsPerWarpGroup == 0);
     static_assert(NumMmaThreads % cutlass::NumThreadsPerWarpGroup == 0);
     static constexpr int NumMmaWarpGroups = NumMmaThreads / cutlass::NumThreadsPerWarpGroup;
     static_assert(NumMmaWarpGroups == 1 || NumMmaWarpGroups == 2 || NumMmaWarpGroups == 3);
 
+    // [FA3-STUDY] Smem layouts are not plain row-major: ss_smem_selector picks a 128B-swizzled
+    // "core matrix" layout that (a) TMA can write natively (the swizzle mode is encoded in the TMA
+    // descriptor, the hardware scatters accordingly) and (b) WGMMA can read bank-conflict-free (the
+    // same swizzle mode is encoded in the GMMA matrix descriptor). Getting TMA and WGMMA to agree on
+    // one swizzle is exactly what these shared atom types accomplish. K and V get a 3rd mode of
+    // extent kStages — that's the pipeline's circular buffer.
+    // Major::K = contiguous along head_dim (how Q/K arrive from gmem). V needs to be MN-major
+    // (contiguous along seqlen_k) for the P@V GEMM, hence TmaMajorV/MmaMajorV above: for fp16/bf16
+    // TMA can load V transposed directly (MN-major); for FP8 WGMMA requires K-major B, so V must be
+    // transposed in smem (Transpose_V machinery below).
     using SmemLayoutAtomQ = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
         decltype(cute::get<0>(TileShape_MNK{})), decltype(cute::get<2>(TileShape_MNK{}))>());
     using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQ{}, select<0, 2>(TileShape_MNK{})));
@@ -245,6 +277,18 @@ struct CollectiveMainloopFwdSm90 {
     using StrideRotary = cute::Stride<int64_t, _1>;
     using StrideDescale = cute::Stride<int64_t, int64_t>;
 
+    // [FA3-STUDY] TMA copy atoms. make_tma_copy builds (on the HOST, in to_underlying_arguments)
+    // a CUtensorMap descriptor: gmem base ptr, tensor shape/strides, smem box shape, swizzle mode.
+    // On device, one thread executes cute::copy(tma.with(barrier, mcast_mask, cache_hint), src, dst)
+    // which lowers to a single `cp.async.bulk.tensor.{2d,3d}.shared::cluster.global.mbarrier` PTX
+    // instruction; the TMA unit then generates all addresses, handles OOB (zero-fill), applies the
+    // smem swizzle, and finally *arrives on the mbarrier with the byte count*.
+    // GmemTiledCopyKV becomes SM90_TMA_LOAD_MULTICAST when ClusterShape > 1: one HBM read of a
+    // K/V block lands in the smem of every CTA whose bit is set in mcast_mask (they share the same
+    // n_block because the cluster is laid out along M — same KV, different Q rows).
+    // TMA_V's gmem tensor is deliberately built with shape/strides transposed
+    // (select<1,0,2,3>(StrideV)) so the descriptor reads V as (headdim, seqlen) — i.e. TMA itself
+    // performs the gmem->smem transpose for the fp16/bf16 P@V GEMM.
     using TMA_Q = decltype(make_tma_copy_A_sm90(
         GmemTiledCopyQ{},
         make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), ShapeQKV{}, StrideQK{}),
@@ -275,6 +319,11 @@ struct CollectiveMainloopFwdSm90 {
     using TMA_Qv = std::conditional_t<HasQv, TMA_Qv_, std::nullptr_t>;
 
     // Set the bytes transferred in this TMA transaction (may involve multiple issues)
+    // [FA3-STUDY] Transaction bytes = the exact number of bytes the mbarrier must observe before it
+    // flips phase. E.g. K with kBlockN=176, hdim=128, fp16: 176*128*2 = 45056 bytes per stage.
+    // The pipeline calls arrive_and_expect_tx(bytes) on the "full" barrier each producer_acquire;
+    // the TMA hardware decrements as data lands. Mismatch == hang or data race, which is why these
+    // are computed from the same SmemLayout the TMA writes.
     static constexpr uint32_t TmaTransactionBytesQ = static_cast<uint32_t>(size(SmemLayoutQ{}) * cutlass::sizeof_bits_v<Element> / 8);
     static constexpr uint32_t TmaTransactionBytesK = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutK{})) * cutlass::sizeof_bits_v<Element> / 8);
     static constexpr uint32_t TmaTransactionBytesV = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutVt{})) * cutlass::sizeof_bits_v<Element> / 8);
@@ -349,6 +398,14 @@ struct CollectiveMainloopFwdSm90 {
     using TensorStorage = std::conditional_t<!Transpose_V, TensorStorageNoTranspose, TensorStorageTransposeV>;
 
     // These are tuned for speed. They don't affect correctness.
+    // [FA3-STUDY] UseSchedulerBarrier enables the inter-warpgroup "ping-pong": WG1 and WG2 take
+    // turns owning the tensor-core issue slot via named barriers WarpSchedulerWG1/WG2 (see
+    // warp_scheduler_barrier_sync/arrive below). While WG1 issues its two WGMMAs, WG2 runs softmax,
+    // and vice versa — so the tensor cores never idle even during the CUDA-core-heavy phases.
+    // Only worth it when softmax cost ~ GEMM cost (small-ish hdim for fp16; the condition flips for
+    // FP8 because FP8 GEMMs are 2x faster, making softmax relatively more expensive).
+    // RescaleOBeforeGemm: for hdim > 128 the O accumulator is big enough that O *= scale is moved
+    // BEFORE the P@V WGMMA issue (into its shadow) instead of after wg_wait, off the critical path.
     static constexpr bool UseSchedulerBarrier = (IntraWGOverlap
         ? (NumMmaWarpGroups >= 2) && (!Is_FP8 ? kHeadDim <= 128 : kHeadDim >= 128)
         : NumMmaWarpGroups == 2)
@@ -586,6 +643,19 @@ struct CollectiveMainloopFwdSm90 {
         }
     }
 
+    // [FA3-STUDY] ===================== PRODUCER: load() =====================
+    // Runs on the load warpgroup, once per work tile. Streams the tile's data:
+    //   Q       : once,  via TMA into smem_q, completion signaled on barrier_Q (transaction barrier)
+    //   K block : per n_block, TMA -> pipeline_k stage (kStages=2 circular buffer)
+    //   V block : per n_block, TMA -> pipeline_v stage, ONE ITERATION BEHIND K (IntraWGOverlap)
+    // n_block runs BACKWARD from n_block_max-1 to n_block_min: for causal masking the highest
+    // block is the partially-masked diagonal one — doing it first lets the consumer run all
+    // subsequent iterations mask-free, and softmax row-max starts from the most relevant scores.
+    // Timeline (steady state, K/V both TMA, cluster=1):
+    //   producer:  acquire k[i%2] -> TMA K(i) ....... acquire v[(i+1)%2] -> TMA V(i+1)
+    //   consumer:  wait k[i%2] (S=QK gemm) release k ... wait v[(i+1)%2] (O+=PV gemm) release v
+    // The producer never blocks on TMA completion itself — only on stage *reuse*
+    // (producer_acquire waits for the consumer's release from kStages iterations ago).
     template <typename SchedulerPrefetch, typename SharedStorage>
     CUTLASS_DEVICE void
     load(Params const& params,
@@ -746,6 +816,19 @@ struct CollectiveMainloopFwdSm90 {
             }
         }
 
+        // [FA3-STUDY] The canonical TMA-pipeline producer step. Anatomy:
+        //  1. producer_acquire: block until the consumer released this stage (empty-barrier wait
+        //     against our phase bit). First kStages iterations pass immediately.
+        //  2. copy(tma.with(full_barrier, mcast_mask, cache_hint), gmem_slice, smem_stage):
+        //     ONE thread issues cp.async.bulk.tensor; .with() binds the stage's full-barrier so the
+        //     TMA unit (not any thread!) arrives on it with TmaTransactionBytesK when the data lands.
+        //     No producer_commit needed in the TMA case — hardware arrival IS the commit.
+        //     EVICT_LAST cache hint: keep K/V in L2 (other CTAs / cluster peers will re-read them).
+        //  3. cp.async fallback (PagedKVNonTMA): 128 threads gather rows via the page table, then
+        //     producer_commit routes their cpasync_barrier_arrive to the full-barrier.
+        // The `(TMA)` partitioned tensors tKgK_TMA/tKsK_TMA were set up above by
+        // block_tma_K.partition_S/D — TMA "partitioning" just computes the box coordinates,
+        // since the hardware moves the whole tile.
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             pipeline_k.producer_acquire(smem_pipe_write);
             if constexpr (!PagedKVNonTMA) {
@@ -773,6 +856,14 @@ struct CollectiveMainloopFwdSm90 {
             }
         };
 
+        // [FA3-STUDY] FP8-only in-smem transpose (Transpose_V). WGMMA needs B K-major for FP8, but V
+        // arrives row-major. So: TMA loads raw V^T into pipeline_vt; the producer WG (all 128
+        // threads, acting as pipeline_vt's *consumer* and pipeline_v's *producer*) does
+        // LDSM.T (smem->regs transposed) -> __byte_perm 8-bit shuffle (LDSM works on 16-bit units;
+        // fp8 pairs must be re-interleaved) -> STSM (regs->smem), then fence_view_async_shared so
+        // the generic-proxy STSM writes are visible to the async-proxy WGMMA reads.
+        // The NamedBarrier before consumer_release matters: PipelineTmaAsync::consumer_release
+        // assumes the warpgroup is converged when called.
         auto copy_Vt_to_V = [&] (auto const& smem_pipe_write) {
             // Instead of maintaining smem_pipe_read as a separate variable, we can just use smem_pipe_write,
             // and exploit the invariance that smem_pipe_write.phase() == smem_pipe_read.phase() ^ 1.
@@ -795,6 +886,9 @@ struct CollectiveMainloopFwdSm90 {
         int warp_idx_in_warpgroup = __shfl_sync(0xffffffff, (threadIdx.x / 32) % 4, 0);
         // If this is true, we're guaranteed that only the first warp will execute this function
         static constexpr bool SingleProducerWarp = NumProducerThreads == cutlass::NumThreadsPerWarp;
+        // [FA3-STUDY] elect_one_sync(): hardware leader election within the warp — the single thread
+        // that issues every TMA below. All other producer threads see should_load_KV == false and
+        // skip the copies entirely (they still participate in named-barrier syncs).
         bool should_load_KV = !Use_TMA_KV || ((SingleProducerWarp || warp_idx_in_warpgroup == 0) && cute::elect_one_sync());
 
         if (should_load_KV) {
@@ -809,6 +903,17 @@ struct CollectiveMainloopFwdSm90 {
             // if (thread_idx == 0) { printf("Producer: main load, after load K, index = %d\n", smem_pipe_write.index());}
         }
 
+        // [FA3-STUDY] Q load. Unlike K/V, Q is loaded ONCE per tile, so it uses a bare transaction
+        // barrier (barrier_Q) instead of a multi-stage pipeline. Protocol:
+        //   1. QueryEmpty named-barrier sync: consumers arrived on it (in mma_init / end of mma())
+        //      to certify they're done reading the *previous* tile's smem_q.
+        //   2. arrive_and_expect_tx(TmaTransactionBytesQ): arm the barrier to expect the bytes.
+        //   3. TMA copy bound to barrier_Q; consumer does barrier_Q.wait(work_idx % 2) in mma().
+        // Phase alternation via work_idx%2 replaces any barrier reset across persistent tiles.
+        // Cache hint: EVICT_FIRST — this Q tile is read by no one else, don't pollute L2
+        // (except Split, where multiple split-CTAs re-read the same Q).
+        // PackGQA branch below: Q rows are gathered with cp.async (TMA can't express the
+        // (qhead, seqlen) interleave), and all producer threads arrive on barrier_Q instead.
         if constexpr (Use_TMA_Q) {
             // Wait for the MMA warpgroups to signal that smem_q is ready
             if (SingleProducerWarp || warp_idx_in_warpgroup == 0) {
@@ -848,6 +953,15 @@ struct CollectiveMainloopFwdSm90 {
         // Wait for the MMA WGs to signal that smem_v are ready and V can be copied from gmem
         // Need ClusterBarrier, not just NamedBarrier. Otherwise we might have CTA 0 finishing the
         // TMA store on O first, call TMA multicast load on V, before CTA 1 can finishing TMA store on O.
+        // [FA3-STUDY] THE smem-aliasing sync point. smem_o (epilogue) occupies the same bytes as
+        // smem_v (see SharedStorage union in flash_fwd_kernel_sm90.h). The epilogue arrives on
+        // barrier_O only after tma_store_wait<0>() confirms O left smem. Only then may this tile's
+        // first V TMA overwrite those bytes. Note K loads (and even this tile's Q) were already
+        // issued ABOVE this wait — only V is gated, which is exactly why V trails K in the pipeline
+        // order. Cluster-scoped because a multicast V load writes the peer CTA's smem too, so BOTH
+        // CTAs' O stores must have drained.
+        // Phase (work_idx + 1) % 2: barrier_O starts "already arrived" for work_idx 0 (first tile
+        // has no previous O store to wait for).
         // if (thread_idx == 0) { printf("Producer: main load, before barrier_O, work_idx = %d\n", work_idx);}
         shared_storage.pipelines.barrier_O.wait((work_idx + 1) % 2);
         // if (thread_idx == 0) { printf("Producer: main load, after barrier_O\n");}
@@ -855,6 +969,17 @@ struct CollectiveMainloopFwdSm90 {
         if constexpr (!Transpose_V && !IntraWGOverlap) {
             if (should_load_KV) { load_V(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/); }
         }
+        // [FA3-STUDY] Steady-state producer loop (IntraWGOverlap, the common case):
+        //   iteration for K(i):  load_K(i) into stage smem_pipe_write, and load_V(i+1) — the
+        //   PREVIOUS n_block — into stage smem_pipe_write_v (the state saved before ++).
+        // Why V lags: the consumer's fwd_step(i) needs K(i) for S=QK^T *now* but V(i+1) for the
+        // P(i+1)@V GEMM (P of the previous block only becomes available after that block's softmax).
+        // Matching the consumption order K(i), V(i+1), K(i-1), V(i), ... keeps both 2-stage
+        // pipelines exactly one producer_acquire ahead of the consumer, and lets V(i)'s seqlen-mask
+        // variant (need_seqlenk_masking only for the very first/last block) be resolved statically.
+        // The loose ends: the first load_V (highest n_block) is issued AFTER the loop's first
+        // iteration acquires it, and the final load_V(n_block_min) happens after the loop exits.
+        // scheduler_prefetch() then overlaps next-tile scheduling with the last V load.
         int n_block_prev = n_block;
         --n_block;
         #pragma unroll (!Transpose_V && Use_TMA_KV ? 2 : 1)
@@ -911,6 +1036,14 @@ struct CollectiveMainloopFwdSm90 {
         }
     }
 
+    // [FA3-STUDY] Inter-warpgroup ping-pong ("pingpong" in the FA3 paper). Named barriers
+    // WarpSchedulerWG1/WG2(/WG3) implement a token ring over the tensor-core issue slot:
+    //   sync()   = wait for MY barrier  (i.e. wait until the other WG hands me the turn)
+    //   arrive() = signal the NEXT WG's barrier (hand the turn over)
+    // In fwd_step: sync() right before issuing the QK WGMMA, arrive() right after issuing the PV
+    // WGMMA. Result: WG1's GEMM-issue window interleaves with WG2's softmax window and vice versa —
+    // across the two warpgroups the tensor cores see a nearly gapless instruction stream.
+    // mma_init() seeds the ring by having WG1 arrive on its own barrier once.
     CUTLASS_DEVICE void
     warp_scheduler_barrier_sync() {
         if constexpr (UseSchedulerBarrier) {
@@ -950,6 +1083,20 @@ struct CollectiveMainloopFwdSm90 {
         }
     }
 
+    // [FA3-STUDY] ===================== CONSUMER: mma() =====================
+    // Runs on each MMA warpgroup, once per work tile. Owns, all in registers:
+    //   tOrO (fp32 O accumulator), softmax.row_max / row_sum, tOrP (converted P scores).
+    // Structure (IntraWGOverlap branch — the common one):
+    //   prologue:   wait barrier_Q, wait K(last); S = Q@K^T; full softmax; convert -> P.
+    //               This block has nothing to overlap with, so it waits wg_wait<0> style.
+    //   main loop:  fwd_step(i) x3 phases (see the big timeline comment at fwd_step below):
+    //                 phase 1: diagonal blocks w/ causal/local mask applied
+    //                 phase 2: bulk blocks, NO masking code at all (the hot loop)
+    //                 phase 3 (local only): left-window mask blocks
+    //               Splitting phases means the bulk loop carries zero mask instructions.
+    //   tail:       final O += P(last_computed)@V; softmax.finalize (1/row_sum, LSE);
+    //               rescale_o; hand smem_q back via QueryEmpty barrier.
+    // Returns false (no work) when the split/causal geometry leaves this tile empty.
     template <typename SharedStorage, typename FrgTensorO, typename Softmax>
     CUTLASS_DEVICE bool
     mma(Params const& params,
@@ -1135,6 +1282,12 @@ struct CollectiveMainloopFwdSm90 {
             cute::copy(smem_tiled_copy_Q, tSsQ_copy_view, tSrQ_copy_view);
         }
 
+        // [FA3-STUDY] PROLOGUE (first, highest n_block): establishes the fwd_step loop invariant
+        // "registers hold P of block i+1, O holds sum through block i+2". There's no previous P to
+        // overlap with, so this one iteration runs sequentially: S=QK^T, wait fully (wg_wait<0>),
+        // apply seqlen-k + causal mask, first softmax (Is_first=true: row_max from scratch, no
+        // rescale), convert to Element into tOrP. Note V(this block) is NOT consumed here — its PV
+        // GEMM is issued inside the first fwd_step, against smem_pipe_read_v.
         if constexpr (IntraWGOverlap) {
             Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
             consumer_wait(pipeline_k, smem_pipe_read);
@@ -1167,6 +1320,38 @@ struct CollectiveMainloopFwdSm90 {
             // tiled_mma_pv.accumulate_ = GMMA::ScaleOut::Zero;
 
             // Each step does gemm0 for iter n_block, gemm1 for iter n_block + 1, and softmax for iter n_block.
+            // [FA3-STUDY] ============ fwd_step: THE FA3 software pipeline ============
+            // Loop invariant on entry (i = this n_block):
+            //   tOrP         = P(i+1)  — softmaxed, type-converted scores of the PREVIOUS block
+            //   tOrO         = sum over blocks i+2 .. n_block_max-1 of P@V (per-row scaled)
+            //   scores_scale = pending rescale factor produced when P(i+1)'s row-max was found
+            // Step-by-step (default path: !HasQv, MmaPV_is_RS, !RescaleOBeforeGemm):
+            //   1. save smem_pipe_read as smem_pipe_read_v (V index = one stage BEHIND K), ++read.
+            //   2. consumer_wait(pipeline_k)          — wait for TMA of K(i) (usually already done)
+            //   3. warp_scheduler_barrier_sync()      — wait for the other WG to yield tensor cores
+            //   4. WGMMA issue: S(i) = Q @ K(i)^T           (wg_wait=-1: DO NOT wait)
+            //   5. consumer_wait(pipeline_v, read_v)  — V(i+1) ready?
+            //   6. WGMMA issue: O += P(i+1) @ V(i+1)        (wg_wait=-1: DO NOT wait)
+            //        -> TWO wgmma groups now in flight back-to-back on the tensor cores.
+            //   7. warp_scheduler_barrier_arrive()    — hand tensor cores to the other WG, which
+            //        issues ITS two GEMMs while we do steps 9-12 on the CUDA cores.
+            //   8. warpgroup_wait<1>()  = "block until at most 1 wgmma group is still pending".
+            //        Groups retire in issue order, so this waits for the older group — S(i) —
+            //        while the newer PV group may still be running.
+            //        Release K(i)'s pipeline stage -> producer can start TMA of K(i-1) NOW.
+            //   9. softcap, mask_fn(S(i))             — CUDA cores, overlapped with PV WGMMA
+            //  10. max_get_scale: new row_max, scores_scale = exp2(old_max - new_max)
+            //  11. online_softmax: S(i) <- exp2(S(i)*scale - max), row_sum accumulate
+            //  12. warpgroup_wait<0>()               — now the PV GEMM has drained too;
+            //        release V(i+1)'s stage -> producer can TMA V(i).
+            //  13. convert S(i) fp32 -> tOrP (fp16/bf16/fp8)   [+ FP8 register permute]
+            //  14. rescale_o: tOrO *= scores_scale   — deferred O correction for the new max
+            // Exit state = entry state with i+1 -> i. The tail after the loop issues the LAST
+            // PV GEMM (P(n_block_min) @ V(n_block_min)) and finalize.
+            // Why it's fast: the tensor cores execute S(i) and PV(i+1) back-to-back with no bubble,
+            // and the entire softmax of block i hides under PV(i+1) (plus, with ping-pong, under
+            // the other WG's GEMMs). The costs: one extra register-resident P tile and the V-lag
+            // choreography in the producer.
             auto fwd_step = [&](int const n_block, auto mask_fn, auto check_inf_type) {
                 static constexpr bool Check_inf = decltype(check_inf_type)::value;
                 PipelineState smem_pipe_read_v(smem_pipe_read.index(), smem_pipe_read.phase(), smem_pipe_read.count());
@@ -1206,6 +1391,12 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
             };
 
+            // [FA3-STUDY] Masking phases. n_block descends, so with causal masking the loop starts
+            // at the diagonal. Phase 1 runs fwd_step with the causal/local mask_fn until
+            // n_block_min_causal_local_mask = the first block fully below the diagonal; phase 2
+            // (next loop) runs the bulk with no_mask_fn — the compiled hot loop contains literally
+            // zero masking instructions; phase 3 (Is_local only) applies the left-window mask.
+            // check_inf is also phase-dependent: only masked phases can produce all -inf rows.
             if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
                 int const n_block_min_causal_local_mask = BlockMN_t::get_n_block_min_causal_local_mask(
@@ -1233,6 +1424,14 @@ struct CollectiveMainloopFwdSm90 {
                     fwd_step(n_block, local_mask_fn, cute::bool_constant<Is_local>{} /*check_inf*/);
                 }
             }
+            // [FA3-STUDY] MAINLOOP TAIL. The loop ends with tOrP = P(n_block_min) not yet multiplied
+            // by V. Sequence: (a) arrive QueryEmpty — all QK GEMMs are done, so the producer may
+            // overwrite smem_q with the NEXT tile's Q while we finish this tile's PV;
+            // (b) issue the final O += P@V; (c) softmax.finalize computes scores_scale = 1/row_sum
+            // (and LSE for the epilogue / split-combine); (d) wait<0>, release the last V stage
+            // (producers hang otherwise — their next producer_acquire would never pass);
+            // (e) rescale_o applies the final normalization. O is now complete in registers and
+            // epilogue.store() takes over (R->S copy, then TMA store, then barrier_O.arrive).
             // Tell producers that smem_q is ready
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
             if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
@@ -1252,6 +1451,13 @@ struct CollectiveMainloopFwdSm90 {
             ++smem_pipe_read;
 
         } else {  // No intra-WG overlap
+            // [FA3-STUDY] Fallback ordering (IntraWGOverlap=false, e.g. hdim<=64 non-causal in
+            // tile_size.h): each fwd_step handles ONE block start-to-finish — S=QK^T, wait, softmax,
+            // then O+=PV of the SAME block. There is no S/PV overlap within the warpgroup; latency
+            // hiding relies purely on the WG1/WG2 ping-pong (note sync() here spans the whole step).
+            // Simpler invariants (K and V share smem_pipe_read; producer loads V(i) with K(i)),
+            // fewer live registers, but tensor-core bubbles while softmax runs — that trade-off is
+            // why tile_size.h enables IntraWGOverlap almost everywhere.
 
             warp_scheduler_barrier_sync();
 
